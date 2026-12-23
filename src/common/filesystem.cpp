@@ -56,6 +56,11 @@ inline T random_number() {
 
 std::string get_lib_directory() {
 
+  // Where dladdr cannot tell: an Android app has its libraries in one flat
+  // directory, and lays out the installation elsewhere.
+  if (const char *dir = std::getenv("ACPP_INSTALL_DIR"))
+    return join_path(dir, "lib");
+
   std::vector<fs::path> paths;
 #ifndef _WIN32
   Dl_info info;

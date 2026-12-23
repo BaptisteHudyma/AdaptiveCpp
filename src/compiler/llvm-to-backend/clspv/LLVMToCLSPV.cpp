@@ -467,7 +467,8 @@ bool LLVMToCLSPVTranslator::translateToBackendFormat(
     InputStream.flush();
   }
 
-  std::string CLSPV = ACPP_CLSPV_PATH;
+  const char *OtherCLSPV = std::getenv("ACPP_CLSPV");
+  std::string CLSPV = OtherCLSPV ? OtherCLSPV : ACPP_CLSPV_PATH;
 
   llvm::SmallVector<std::string> Args{"-x=ir",
                                       "--physical-storage-buffers",
