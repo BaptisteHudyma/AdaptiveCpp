@@ -31,7 +31,27 @@
   }
 
 ACPP_SUBGROUP_FLOAT_REDUCTION(f16)
-ACPP_SUBGROUP_FLOAT_REDUCTION(f32)
+
+// The device's own sub-group operations (GroupNonUniformArithmetic), far smaller than the shuffles above
+__acpp_f32 sub_group_reduce_add(__acpp_f32) __attribute__((convergent));
+__acpp_f32 sub_group_reduce_min(__acpp_f32) __attribute__((convergent));
+__acpp_f32 sub_group_reduce_max(__acpp_f32) __attribute__((convergent));
+
+HIPSYCL_SSCP_CONVERGENT_BUILTIN
+__acpp_f32 __acpp_sscp_sub_group_reduce_f32(__acpp_sscp_algorithm_op op, __acpp_f32 x) {
+  switch (op) {
+  case __acpp_sscp_algorithm_op::plus:
+    return sub_group_reduce_add(x);
+  case __acpp_sscp_algorithm_op::multiply:
+    return hipsycl::libkernel::sscp::sg_reduce<__acpp_sscp_algorithm_op::multiply>(x);
+  case __acpp_sscp_algorithm_op::min:
+    return sub_group_reduce_min(x);
+  case __acpp_sscp_algorithm_op::max:
+    return sub_group_reduce_max(x);
+  default:
+    return __acpp_f32{};
+  }
+}
 ACPP_SUBGROUP_FLOAT_REDUCTION(f64)
 
 #define ACPP_SUBGROUP_INT_REDUCTION(fn_suffix, type)                                               \

@@ -598,6 +598,7 @@ static void verify_spv_capabilities(const uint16_t phys_dev_features,
     // Always supported
     case spv::CapabilityShader:
     case spv::CapabilityPhysicalStorageBufferAddresses:
+    case spv::CapabilityGroupNonUniformArithmetic: // on every device tried
       break;
     case spv::CapabilityInt8:
       check_support(vk_device_features::shaderInt8,
