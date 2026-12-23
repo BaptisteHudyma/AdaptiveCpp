@@ -21,19 +21,19 @@ __acpp_int32 sub_group_any(__acpp_int32) __attribute__((convergent));
  */
 HIPSYCL_SSCP_CONVERGENT_BUILTIN
 bool __acpp_sscp_work_group_any(bool pred) {
-  return __acpp_sscp_work_group_reduce_i8(__acpp_sscp_algorithm_op::logical_or,
+  return __acpp_sscp_work_group_reduce_i32(__acpp_sscp_algorithm_op::logical_or,
                                           pred);
 }
 
 HIPSYCL_SSCP_CONVERGENT_BUILTIN
 bool __acpp_sscp_work_group_all(bool pred) {
-  return __acpp_sscp_work_group_reduce_i8(__acpp_sscp_algorithm_op::logical_and,
+  return __acpp_sscp_work_group_reduce_i32(__acpp_sscp_algorithm_op::logical_and,
                                           pred);
 }
 
 HIPSYCL_SSCP_CONVERGENT_BUILTIN
 bool __acpp_sscp_work_group_none(bool pred) {
-  bool result_or = __acpp_sscp_work_group_reduce_i8(
+  bool result_or = __acpp_sscp_work_group_reduce_i32(
       __acpp_sscp_algorithm_op::logical_or, pred);
   return !result_or;
 }
