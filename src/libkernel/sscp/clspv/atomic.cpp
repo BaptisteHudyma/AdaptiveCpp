@@ -934,6 +934,24 @@ __acpp_f32 atomic_fetch_add_explicit(volatile __acpp_f32
                                      __acpp_f32 x, __acpp_int32 order,
                                      __acpp_int32 scope);
 
+// Float add by compare and swap: Adreno 810 has no shaderBufferFloat32AtomicAdd
+__acpp_int32 atomic_cmpxchg(volatile __acpp_int32 __attribute__((address_space(1))) *ptr,
+                            __acpp_int32 expected, __acpp_int32 desired);
+__acpp_int32 atomic_cmpxchg(volatile __acpp_int32 __attribute__((address_space(3))) *ptr,
+                            __acpp_int32 expected, __acpp_int32 desired);
+
+template <class P> static __acpp_f32 cas_add_f32(P ptr, __acpp_f32 x) {
+  __acpp_int32 seen = *ptr;
+  while (true) {
+    const __acpp_f32 old = __builtin_bit_cast(__acpp_f32, seen);
+    const __acpp_int32 found =
+        atomic_cmpxchg(ptr, seen, __builtin_bit_cast(__acpp_int32, old + x));
+    if (found == seen)
+      return old;
+    seen = found;
+  }
+}
+
 HIPSYCL_SSCP_BUILTIN __acpp_f32 __acpp_sscp_atomic_fetch_add_f32(
     __acpp_sscp_address_space as, __acpp_sscp_memory_order order,
     __acpp_sscp_memory_scope scope, __acpp_f32 *ptr, __acpp_f32 x) {
@@ -941,12 +959,12 @@ HIPSYCL_SSCP_BUILTIN __acpp_f32 __acpp_sscp_atomic_fetch_add_f32(
   auto s = builtin_memory_scope(scope);
   if (as == __acpp_sscp_address_space::global_space) {
     auto casted_ptr =
-        (volatile __acpp_f32 __attribute__((address_space(1))) *)ptr;
-    return atomic_fetch_add_explicit(casted_ptr, x, o, s);
+        (volatile __acpp_int32 __attribute__((address_space(1))) *)ptr;
+    return cas_add_f32(casted_ptr, x);
   } else if (as == __acpp_sscp_address_space::local_space) {
     auto casted_ptr =
-        (volatile __acpp_f32 __attribute__((address_space(3))) *)ptr;
-    return atomic_fetch_add_explicit(casted_ptr, x, o, s);
+        (volatile __acpp_int32 __attribute__((address_space(3))) *)ptr;
+    return cas_add_f32(casted_ptr, x);
   } else {
     auto casted_ptr =
         (volatile __acpp_f32 __attribute__((address_space(4))) *)ptr;
