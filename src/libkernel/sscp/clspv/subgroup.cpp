@@ -43,5 +43,8 @@ HIPSYCL_SSCP_BUILTIN __acpp_uint32 __acpp_sscp_get_subgroup_id() {
 }
 
 HIPSYCL_SSCP_BUILTIN __acpp_uint32 __acpp_sscp_get_num_subgroups() {
-  return get_num_sub_groups();
+  // the Adreno 810 driver returns 1 whatever the group: computed instead
+  const auto max_size = __acpp_sscp_get_subgroup_max_size();
+  return (__acpp_sscp_get_local_size_x() * __acpp_sscp_get_local_size_y() *
+              __acpp_sscp_get_local_size_z() + max_size - 1) / max_size;
 }
