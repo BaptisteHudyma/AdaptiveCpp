@@ -34,6 +34,8 @@
 #include <llvm/IR/GlobalVariable.h>
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/Instructions.h>
+#include <llvm/IR/IntrinsicInst.h>
+#include <llvm/IR/Operator.h>
 #include <llvm/IR/LLVMContext.h>
 #include <llvm/IR/Metadata.h>
 #include <llvm/IR/Module.h>
@@ -55,6 +57,139 @@ namespace {
 
 static const char *DynamicLocalMemArrayName =
     "__acpp_sscp_spirv_dynamic_local_mem";
+
+// Zeroing a few elements of a buffer (LLVM makes it a memset of bytes) becomes
+// stores of the type the buffer is accessed with elsewhere: a byte access makes
+// clspv take the whole buffer for bytes (see flattenGEPs).
+void expandSmallMemsets(llvm::Module &M) {
+  const llvm::DataLayout &DL = M.getDataLayout();
+  llvm::Type *I8 = llvm::Type::getInt8Ty(M.getContext());
+  llvm::SmallVector<llvm::MemSetInst *, 8> Memsets;
+  for (auto &F : M)
+    for (auto &BB : F)
+      for (auto &I : BB)
+        if (auto *MS = llvm::dyn_cast<llvm::MemSetInst>(&I))
+          Memsets.push_back(MS);
+  for (auto *MS : Memsets) {
+    auto *Length = llvm::dyn_cast<llvm::ConstantInt>(MS->getLength());
+    auto *Value = llvm::dyn_cast<llvm::ConstantInt>(MS->getValue());
+    llvm::Value *Base = MS->getDest();
+    while (auto *Op = llvm::dyn_cast<llvm::GEPOperator>(Base))
+      Base = Op->getPointerOperand();
+    if (!Length || !Value || !Value->isZero() || !llvm::isa<llvm::Argument>(Base))
+      continue;
+    llvm::Type *T = nullptr;
+    llvm::SmallVector<llvm::Value *, 16> Pointers{Base};
+    for (size_t P = 0; P < Pointers.size() && !T; ++P)
+      for (auto *U : Pointers[P]->users()) {
+        if (llvm::isa<llvm::GEPOperator>(U))
+          Pointers.push_back(U);
+        else if (auto *L = llvm::dyn_cast<llvm::LoadInst>(U))
+          T = L->getType();
+        else if (auto *S = llvm::dyn_cast<llvm::StoreInst>(U);
+                 S && S->getPointerOperand() == Pointers[P])
+          T = S->getValueOperand()->getType();
+      }
+    if (!T || !(T->isIntegerTy() || T->isFloatingPointTy()))
+      continue;
+    const uint64_t Size = DL.getTypeStoreSize(T).getFixedValue();
+    if (Size < 4 || Length->getZExtValue() % Size != 0 ||
+        Length->getZExtValue() > 64 || MS->getDestAlign().valueOrOne().value() < Size)
+      continue;
+    llvm::IRBuilder<> Builder(MS);
+    for (uint64_t Offset = 0; Offset < Length->getZExtValue(); Offset += Size)
+      Builder.CreateStore(llvm::Constant::getNullValue(T),
+                          Builder.CreateGEP(I8, MS->getDest(), Builder.getInt64(Offset)));
+    MS->eraseFromParent();
+  }
+}
+
+// Rewrites chains of address computations as one `gep T, base, %i`, T being the
+// type loaded or stored. clspv gets two forms of LLVM's canonical IR wrong:
+// - `gep T, (gep i8, @localmem, C), %i` (a local accessor that is not the first):
+//   the index is dropped, every element reads the same address;
+// - `gep i8, base, %bytes`: a float is stored as four bytes, slow everywhere and
+//   wrong on Adreno 810 (0x3d68b7cf is written as 0x686868d6).
+void flattenGEPs(llvm::Module &M) {
+  const llvm::DataLayout &DL = M.getDataLayout();
+  llvm::Type *I32 = llvm::Type::getInt32Ty(M.getContext());
+  llvm::Type *I64 = llvm::Type::getInt64Ty(M.getContext());
+  llvm::SmallVector<llvm::GetElementPtrInst *, 16> GEPs;
+  for (auto &F : M)
+    for (auto &BB : F)
+      for (auto &I : BB)
+        if (auto *GEP = llvm::dyn_cast<llvm::GetElementPtrInst>(&I))
+          GEPs.push_back(GEP);
+
+  // The type of 4 bytes or more that every load and store through GEP has
+  auto AccessType = [&](llvm::GetElementPtrInst *GEP) -> llvm::Type * {
+    llvm::Type *T = nullptr;
+    for (auto *U : GEP->users()) {
+      llvm::Type *Here = nullptr;
+      if (auto *L = llvm::dyn_cast<llvm::LoadInst>(U))
+        Here = L->getType();
+      else if (auto *S = llvm::dyn_cast<llvm::StoreInst>(U);
+               S && S->getPointerOperand() == GEP)
+        Here = S->getValueOperand()->getType();
+      if (!Here || (T && T != Here) || Here->isVectorTy() ||
+          DL.getTypeStoreSize(Here).getFixedValue() < 4)
+        return nullptr;
+      T = Here;
+    }
+    return T;
+  };
+
+  // Local memory is an array of i32; smaller elements keep their own type
+  auto LocalType = [&](llvm::GetElementPtrInst *GEP) -> llvm::Type * {
+    for (auto *U : GEP->users())
+      if (llvm::getLoadStorePointerOperand(U) == GEP &&
+          DL.getTypeStoreSize(llvm::getLoadStoreType(U)).getFixedValue() < 4)
+        return llvm::getLoadStoreType(U);
+    return I32;
+  };
+
+  for (auto *GEP : GEPs) {
+    llvm::SmallMapVector<llvm::Value *, llvm::APInt, 4> Variables;
+    llvm::APInt Constant(64, 0);
+    llvm::Value *Base = GEP;
+    bool Ok = true, Bytes = false;
+    while (auto *Op = llvm::dyn_cast<llvm::GEPOperator>(Base)) {
+      Bytes = Bytes || Op->getSourceElementType()->isIntegerTy(8);
+      Ok = Ok && Op->collectOffset(DL, 64, Variables, Constant);
+      Base = Op->getPointerOperand();
+    }
+    auto *GV = llvm::dyn_cast<llvm::GlobalVariable>(Base);
+    const bool LocalMem =
+        GV && GV->getName().starts_with("__acpp_sscp_spirv_dynamic_local_mem");
+    const bool Argument = llvm::isa<llvm::Argument>(Base);
+    llvm::Type *T = LocalMem ? LocalType(GEP) : Bytes && Argument ? AccessType(GEP) : nullptr;
+    if (!Ok || !T)
+      continue;
+    const int64_t Size = DL.getTypeStoreSize(T).getFixedValue();
+    if (Constant.srem(Size) != 0 || !llvm::isPowerOf2_64(Size))
+      continue;
+    llvm::IRBuilder<> Builder(GEP);
+    auto Int = [&](int64_t X) { return llvm::ConstantInt::getSigned(I64, X); };
+    llvm::Value *Index = Int(Constant.sdiv(Size).getSExtValue());
+    llvm::Value *Odd = nullptr; // bytes from scales that are not whole elements
+    for (auto &[V, Scale] : Variables) {
+      llvm::Value *X = Builder.CreateSExtOrTrunc(V, I64);
+      const int64_t S = Scale.getSExtValue();
+      if (S % Size == 0) {
+        Index = Builder.CreateAdd(Index, Builder.CreateMul(X, Int(S / Size)));
+      } else {
+        X = Builder.CreateMul(X, Int(S));
+        Odd = Odd ? Builder.CreateAdd(Odd, X) : X;
+      }
+    }
+    if (Odd) // their sum is a multiple of the element: accesses are aligned
+      Index = Builder.CreateAdd(Index, Builder.CreateAShr(Odd, llvm::Log2_64(Size)));
+    GEP->replaceAllUsesWith(Builder.CreateGEP(T, Base, {Index}));
+  }
+  for (auto It = GEPs.rbegin(); It != GEPs.rend(); ++It)
+    if ((*It)->use_empty())
+      (*It)->eraseFromParent();
+}
 
 // 8 and 16-bit kernel arguments (a captured bool) read as 0 from a uniform
 // buffer on Adreno: take them as 32-bit integers, whose low bits are the value.
@@ -458,6 +593,8 @@ bool LLVMToCLSPVTranslator::optimizeFlavoredIR(llvm::Module &M,
   MPM.addPass(ConstantAddrSpacePass());
   MPM.addPass(llvm::createModuleToFunctionPassAdaptor(LegalizeIntWidthsPass()));
   MPM.run(M, *PH.ModuleAnalysisManager);
+  expandSmallMemsets(M); // needs the address spaces inferred above
+  flattenGEPs(M);
   widenSmallArguments(M, KernelNames);
 
   return Result;
