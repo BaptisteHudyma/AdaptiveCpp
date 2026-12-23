@@ -17,6 +17,11 @@
 #include <limits>
 #include <sstream>
 
+// Only in the beta headers, which Vulkan-Hpp does not include by default
+#ifndef VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME
+#define VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME "VK_KHR_portability_subset"
+#endif
+
 namespace hipsycl {
 namespace rt {
 
