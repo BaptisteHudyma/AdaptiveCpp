@@ -8,6 +8,7 @@
  * See file LICENSE in the project root for full license details.
  */
 // SPDX-License-Identifier: BSD-2-Clause
+#include <algorithm>
 #include "hipSYCL/runtime/vk/vk_code_object.hpp"
 #include "hipSYCL/runtime/vk/vk_allocator.hpp"
 #include "hipSYCL/runtime/vk/vk_hardware_manager.hpp"
@@ -382,13 +383,17 @@ void vk_kernel_pipeline::set_args(vk::CommandBuffer &cmd_buf,
 
   for (const auto &spv_arg : _kern_obj->get_spv_args()) {
     void *kernel_arg = kernel_args[spv_arg._pos];
+    // arguments under 32 bits are widened in the kernel
+    const std::size_t size = std::min<std::size_t>(
+        spv_arg._size, arg_mapper.get_mapped_arg_sizes()[spv_arg._pos]);
     if (spv_arg.is_push_constant()) {
       void *dest = push_constants.data() + spv_arg._offset;
-      std::memcpy(dest, kernel_arg, spv_arg._size);
+      std::memcpy(dest, kernel_arg, size);
     } else if (spv_arg.is_uniform()) {
       void *vptr = kernel_desc.map_memory(spv_arg._binding, spv_arg._offset,
                                           spv_arg._size);
-      std::memcpy(vptr, kernel_arg, spv_arg._size);
+      std::memset(vptr, 0, spv_arg._size);
+      std::memcpy(vptr, kernel_arg, size);
       kernel_desc.unmap_memory();
     } else {
       assert(false && "handle unknown arg");

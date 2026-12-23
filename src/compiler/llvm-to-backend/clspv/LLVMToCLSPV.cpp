@@ -32,6 +32,7 @@
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/DebugInfo.h>
 #include <llvm/IR/GlobalVariable.h>
+#include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/LLVMContext.h>
 #include <llvm/IR/Metadata.h>
@@ -54,6 +55,50 @@ namespace {
 
 static const char *DynamicLocalMemArrayName =
     "__acpp_sscp_spirv_dynamic_local_mem";
+
+// 8 and 16-bit kernel arguments (a captured bool) read as 0 from a uniform
+// buffer on Adreno: take them as 32-bit integers, whose low bits are the value.
+void widenSmallArguments(llvm::Module &M,
+                         const std::vector<std::string> &KernelNames) {
+  llvm::Type *I32 = llvm::Type::getInt32Ty(M.getContext());
+  auto IsSmall = [](llvm::Type *T) {
+    return T->isIntegerTy() && T->getIntegerBitWidth() < 32;
+  };
+  for (const auto &Name : KernelNames) {
+    llvm::Function *F = M.getFunction(Name);
+    if (!F || F->isDeclaration())
+      continue;
+    llvm::SmallVector<llvm::Type *> Params;
+    bool Any = false;
+    for (auto &A : F->args()) {
+      Any = Any || IsSmall(A.getType());
+      Params.push_back(IsSmall(A.getType()) ? I32 : A.getType());
+    }
+    if (!Any)
+      continue;
+    auto *New = llvm::Function::Create(
+        llvm::FunctionType::get(F->getReturnType(), Params, F->isVarArg()),
+        F->getLinkage(), F->getAddressSpace(), "", &M);
+    New->copyAttributesFrom(F);
+    New->copyMetadata(F, 0);
+    New->takeName(F);
+    New->splice(New->begin(), F);
+    llvm::IRBuilder<> Builder(&*New->getEntryBlock().getFirstInsertionPt());
+    for (auto &A : F->args()) {
+      llvm::Argument *B = New->getArg(A.getArgNo());
+      B->takeName(&A);
+      if (IsSmall(A.getType())) {
+        New->setAttributes(New->getAttributes().removeParamAttributes(
+            M.getContext(), A.getArgNo()));
+        A.replaceAllUsesWith(Builder.CreateTrunc(B, A.getType()));
+      } else {
+        A.replaceAllUsesWith(B);
+      }
+    }
+    F->replaceAllUsesWith(New);
+    F->eraseFromParent();
+  }
+}
 
 bool setDynamicLocalMemoryCapacity(llvm::Module &M, unsigned numBytes) {
   llvm::GlobalVariable *GV = M.getGlobalVariable(DynamicLocalMemArrayName);
@@ -413,6 +458,7 @@ bool LLVMToCLSPVTranslator::optimizeFlavoredIR(llvm::Module &M,
   MPM.addPass(ConstantAddrSpacePass());
   MPM.addPass(llvm::createModuleToFunctionPassAdaptor(LegalizeIntWidthsPass()));
   MPM.run(M, *PH.ModuleAnalysisManager);
+  widenSmallArguments(M, KernelNames);
 
   return Result;
 }
