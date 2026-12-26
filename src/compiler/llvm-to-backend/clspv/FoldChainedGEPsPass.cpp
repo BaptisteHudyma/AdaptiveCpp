@@ -33,6 +33,7 @@
 #include "hipSYCL/compiler/llvm-to-backend/clspv/FoldChainedGEPsPass.hpp"
 
 #include <llvm/ADT/MapVector.h>
+#include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/ADT/SmallVector.h>
 #include <llvm/Analysis/ValueTracking.h>
 #include <llvm/IR/Constants.h>
@@ -51,11 +52,34 @@ namespace {
 
 constexpr unsigned LocalAddrSpace = 3;
 
+/// Whether V is a multiple of 2^Bits, assuming it for the values in Visited.
+/// Unlike computeKnownBits(), this follows a phi through selects and adds.
+static bool isMultiple(const llvm::Value *V, unsigned Bits,
+                       const llvm::DataLayout &DL,
+                       llvm::SmallPtrSetImpl<const llvm::Value *> &Visited) {
+  if (!Visited.insert(V).second ||
+      llvm::computeKnownBits(V, DL).countMinTrailingZeros() >= Bits)
+    return true;
+  auto Check = [&](const llvm::Value *Op) {
+    return isMultiple(Op, Bits, DL, Visited);
+  };
+  if (auto *Phi = llvm::dyn_cast<llvm::PHINode>(V))
+    return llvm::all_of(Phi->incoming_values(), Check);
+  if (auto *Select = llvm::dyn_cast<llvm::SelectInst>(V))
+    return Check(Select->getTrueValue()) && Check(Select->getFalseValue());
+  auto *Op = llvm::dyn_cast<llvm::BinaryOperator>(V);
+  if (Op && Op->getOpcode() == llvm::Instruction::Add)
+    return Check(Op->getOperand(0)) && Check(Op->getOperand(1));
+  if (Op && Op->getOpcode() == llvm::Instruction::Mul)
+    return Check(Op->getOperand(0)); // the scale is on the right
+  return false;
+}
+
 /// Whether Offset, that GEP adds to an aligned pointer, is a multiple of Bytes.
 static bool isAligned(llvm::GetElementPtrInst *GEP, const llvm::Value *Offset,
                       uint64_t Bytes, const llvm::DataLayout &DL) {
-  if (llvm::computeKnownBits(Offset, DL).countMinTrailingZeros() >=
-      llvm::Log2_64(Bytes))
+  llvm::SmallPtrSet<const llvm::Value *, 8> Visited;
+  if (isMultiple(Offset, llvm::Log2_64(Bytes), DL, Visited))
     return true;
   return !GEP->use_empty() && llvm::all_of(GEP->users(), [&](auto *U) {
     return llvm::getLoadStorePointerOperand(U) == GEP &&

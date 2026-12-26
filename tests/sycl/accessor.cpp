@@ -212,6 +212,43 @@ BOOST_AUTO_TEST_CASE_TEMPLATE(local_accessor_pointer_select, T, local_accessor_t
     [](int lid) { return lid % 2 ? lid : 63 - lid; });
 }
 
+template<class T>
+using local_atomic_ref = sycl::atomic_ref<T, sycl::memory_order::relaxed,
+  sycl::memory_scope::work_group, sycl::access::address_space::local_space>;
+
+BOOST_AUTO_TEST_CASE(local_accessor_pointer_select_atomic) {
+  test_local_accessor_pointers<int>(
+    [](int* first, int* second, int lid) {
+      int *p = lid % 2 ? first : second;
+      const int old = local_atomic_ref<int>{p[lid]}.fetch_add(100);
+      return old + p[lid];
+    },
+    [](int lid) { return 2 * (lid % 2 ? lid : 63 - lid) + 100; });
+}
+
+// The pointer comes out of a loop that chooses it with a select
+BOOST_AUTO_TEST_CASE(local_accessor_pointer_search_atomic) {
+  test_local_accessor_pointers<int>(
+    [](int* first, int*, int lid) {
+      int *p = std::lower_bound(first, first + 64, lid);
+      return local_atomic_ref<int>{*p}.load();
+    },
+    [](int lid) { return lid; });
+}
+
+BOOST_AUTO_TEST_CASE(local_accessor_pointer_find_atomic) {
+  test_local_accessor_pointers<int>(
+    [](int* first, int* second, int lid) {
+      int *found = first;
+      for(int *p = first; p != first + lid; ++p)
+        if(*p == lid / 2)
+          found = p;
+      int *p = lid % 3 ? found : second + lid;
+      return local_atomic_ref<int>{*p}.load();
+    },
+    [](int lid) { return lid % 3 ? lid / 2 : 63 - lid; });
+}
+
 BOOST_AUTO_TEST_CASE(loc_accessor_implicit_conversion){
 
 

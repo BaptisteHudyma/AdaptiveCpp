@@ -115,6 +115,9 @@ becomes
 of a `phi` or `select` of constants, but it can once they are offsets.
 `FoldChainedGEPsPass` then turns the byte offsets into element indices.
 
+Local pointers that are stored in memory (e.g. in an array of pointers), or that
+are converted to an integer and back, are still not supported.
+
 ## MemsetLoweringPass
 
 > Note: A fix has since been merged into clspv in for this issue, but
