@@ -34,6 +34,7 @@
 
 #include <llvm/ADT/MapVector.h>
 #include <llvm/ADT/SmallVector.h>
+#include <llvm/Analysis/ValueTracking.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/DataLayout.h>
 #include <llvm/IR/IRBuilder.h>
@@ -41,11 +42,26 @@
 #include <llvm/IR/Module.h>
 #include <llvm/IR/Operator.h>
 #include <llvm/IR/PassManager.h>
+#include <llvm/Transforms/Utils/Local.h>
 
 namespace hipsycl {
 namespace compiler {
 
 namespace {
+
+constexpr unsigned LocalAddrSpace = 3;
+
+/// Whether Offset, that GEP adds to an aligned pointer, is a multiple of Bytes.
+static bool isAligned(llvm::GetElementPtrInst *GEP, const llvm::Value *Offset,
+                      uint64_t Bytes, const llvm::DataLayout &DL) {
+  if (llvm::computeKnownBits(Offset, DL).countMinTrailingZeros() >=
+      llvm::Log2_64(Bytes))
+    return true;
+  return !GEP->use_empty() && llvm::all_of(GEP->users(), [&](auto *U) {
+    return llvm::getLoadStorePointerOperand(U) == GEP &&
+           llvm::getLoadStoreAlignment(U).value() >= Bytes;
+  });
+}
 
 /// Try to fold a two-level GEP chain:
 ///   outer = getelementptr i8, ptr inner, i64 C   (C = constant byte offset)
@@ -135,7 +151,6 @@ tryFoldChainedGEP(llvm::GetElementPtrInst *Outer, const llvm::DataLayout &DL) {
 /// array's, clspv drops indices from such chains, e.g. for float.
 static llvm::Value *tryFlattenLocalMemoryGEP(llvm::GetElementPtrInst *GEP,
                                              const llvm::DataLayout &DL) {
-  constexpr unsigned LocalAddrSpace = 3;
   if (GEP->getPointerAddressSpace() != LocalAddrSpace ||
       GEP->getType()->isVectorTy())
     return nullptr;
@@ -176,21 +191,31 @@ static llvm::Value *tryFlattenLocalMemoryGEP(llvm::GetElementPtrInst *GEP,
     }
   }
 
-  if (Offset.srem(ElemBytes) != 0)
-    return nullptr;
-  for (auto &[V, Scale] : Scales)
-    if (Scale.srem(ElemBytes) != 0)
-      return nullptr;
-
   llvm::IRBuilder<> Builder(GEP);
-  auto Const = [&](const llvm::APInt &Bytes) {
-    return llvm::ConstantInt::getSigned(IdxTy, Bytes.getSExtValue() / ElemBytes);
+  auto Const = [&](int64_t X) {
+    return llvm::ConstantInt::getSigned(IdxTy, X);
   };
-  llvm::Value *Index = Const(Offset);
+  llvm::Value *Index = Const(0);
+  llvm::Value *Bytes = Const(0); // sum of what is not in whole elements
+  auto Add = [&](llvm::Value *V, int64_t Scale) {
+    llvm::Value *&Sum = Scale % ElemBytes == 0 ? Index : Bytes;
+    if (Scale % ElemBytes == 0)
+      Scale /= ElemBytes;
+    Sum = Builder.CreateAdd(Sum, Builder.CreateMul(V, Const(Scale)));
+  };
+  Add(Const(1), Offset.getSExtValue());
   for (auto &[V, Scale] : Scales)
+    Add(Builder.CreateSExtOrTrunc(V, IdxTy), Scale.getSExtValue());
+  if (Bytes != Const(0)) {
+    if (!llvm::isPowerOf2_64(ElemBytes) ||
+        !isAligned(GEP, Bytes, ElemBytes, DL)) {
+      llvm::RecursivelyDeleteTriviallyDeadInstructions(Index);
+      llvm::RecursivelyDeleteTriviallyDeadInstructions(Bytes);
+      return nullptr;
+    }
     Index = Builder.CreateAdd(
-        Index,
-        Builder.CreateMul(Builder.CreateSExtOrTrunc(V, IdxTy), Const(Scale)));
+        Index, Builder.CreateAShr(Bytes, llvm::Log2_64(ElemBytes)));
+  }
   return Builder.CreateGEP(ElemTy, Array, {Index}, GEP->getName());
 }
 

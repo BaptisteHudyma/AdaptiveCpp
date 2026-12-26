@@ -85,6 +85,36 @@ space.
 `clspv` ignores LLVM freeze, assume, and lifetime intrinsics. Remove them early
 in the pipeline to make the IR cleaner.
 
+### LocalPointersToOffsetsPass
+
+Local accessors are slices of one global array, and local memory has no address
+in Vulkan. `clspv`
+[generates invalid SPIR-V](https://github.com/google/clspv/issues/1779) for
+pointers into that array which are chosen at run time, or whose address is
+observed. For example, a loop that
+compares its pointer with the start of the first local accessor never finishes
+([AdaptiveCpp issue #2395](https://github.com/AdaptiveCpp/AdaptiveCpp/issues/2395)),
+and a `select` between two local accessors does not compile
+([AdaptiveCpp issue #2396](https://github.com/AdaptiveCpp/AdaptiveCpp/issues/2396)).
+
+This pass computes byte offsets into the array instead of pointers in `phi`,
+`select`, `icmp` and `ptrtoint` instructions:
+
+```llvm
+%p = phi ptr addrspace(3) [ @array, %entry ], [ %p.next, %loop ]
+```
+
+becomes
+
+```llvm
+%o = phi i64 [ 0, %entry ], [ %o.next, %loop ]
+%p = getelementptr i8, ptr addrspace(3) @array, i64 %o
+```
+
+`InferAddressSpacesPass` runs again afterwards. It cannot infer the address space
+of a `phi` or `select` of constants, but it can once they are offsets.
+`FoldChainedGEPsPass` then turns the byte offsets into element indices.
+
 ## MemsetLoweringPass
 
 > Note: A fix has since been merged into clspv in for this issue, but

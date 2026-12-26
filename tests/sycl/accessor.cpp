@@ -137,6 +137,81 @@ BOOST_AUTO_TEST_CASE(local_accessor_of_arrays) {
     BOOST_TEST(result[i] == static_cast<float>(size - i));
 }
 
+// The value v was given by detail::initialize_type(), from its last element
+template<class T>
+int get_initial_value(const T& v) {
+  if constexpr(detail::is_sycl_vec_v<T>) {
+    constexpr int last = static_cast<int>(T::size()) - 1;
+    return static_cast<int>(v[last]) - last;
+  } else {
+    return static_cast<int>(v);
+  }
+}
+
+// body(first, second, lid) runs in a group of 64 work-items, once lid is stored
+// in first[lid] and 63 - lid in second[lid]
+template<class T, class Body, class Expected>
+void test_local_accessor_pointers(Body body, Expected expected) {
+  constexpr int size = 64;
+
+  sycl::queue queue;
+  std::vector<int> result(size);
+  {
+    sycl::buffer<int, 1> buf{result.data(), result.size()};
+    queue.submit([&](sycl::handler& cgh) {
+      sycl::accessor out{buf, cgh, sycl::write_only, sycl::no_init};
+      sycl::local_accessor<T, 1> first{size, cgh};
+      sycl::local_accessor<T, 1> second{size, cgh};
+
+      cgh.parallel_for(sycl::nd_range<1>{size, size},
+        [=](sycl::nd_item<1> item) {
+          const int lid = static_cast<int>(item.get_local_id(0));
+          first[lid] = detail::initialize_type<T>(lid);
+          second[lid] = detail::initialize_type<T>(size - 1 - lid);
+          sycl::group_barrier(item.get_group());
+          out[lid] = body(&first[0], &second[0], lid);
+        });
+    });
+  }
+
+  for(int i = 0; i < size; ++i)
+    BOOST_TEST(result[i] == expected(i));
+}
+
+BOOST_AUTO_TEST_CASE_TEMPLATE(local_accessor_pointer_loop, T, local_accessor_types) {
+  test_local_accessor_pointers<T>(
+    [](const T* first, const T* second, int lid) {
+      int sum = 0;
+      for(const T *p = first, *end = first + lid; p != end; ++p)
+        sum += get_initial_value(*p);
+      for(const T *p = second + lid; p > second;)
+        sum -= get_initial_value(*--p);
+      return sum;
+    },
+    [](int lid) { return lid * (lid - 1) - 63 * lid; });
+}
+
+BOOST_AUTO_TEST_CASE_TEMPLATE(local_accessor_pointer_find, T, local_accessor_types) {
+  test_local_accessor_pointers<T>(
+    [](const T* first, const T* second, int lid) {
+      const T *found = nullptr;
+      for(const T *p = second; p != second + lid; ++p)
+        if(get_initial_value(*p) == lid)
+          found = p;
+      return found ? static_cast<int>(found - second) : -1;
+    },
+    [](int lid) { return lid > 31 ? 63 - lid : -1; });
+}
+
+BOOST_AUTO_TEST_CASE_TEMPLATE(local_accessor_pointer_select, T, local_accessor_types) {
+  test_local_accessor_pointers<T>(
+    [](const T* first, const T* second, int lid) {
+      const T *p = lid % 2 ? first : second;
+      return get_initial_value(p[lid]);
+    },
+    [](int lid) { return lid % 2 ? lid : 63 - lid; });
+}
+
 BOOST_AUTO_TEST_CASE(loc_accessor_implicit_conversion){
 
 
